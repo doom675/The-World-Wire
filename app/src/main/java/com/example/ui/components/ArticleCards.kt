@@ -3,7 +3,6 @@ package com.example.ui.components
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -23,17 +22,24 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.SubcomposeAsyncImage
+import coil.compose.AsyncImage
+import coil.request.CachePolicy
+import coil.request.ImageRequest
 import com.example.R
 import com.example.data.model.Article
 import com.example.ui.theme.EditorialTheme
@@ -48,6 +54,8 @@ fun TopStoryCard(
     modifier: Modifier = Modifier
 ) {
     val colors = EditorialTheme.colors
+    val context = LocalContext.current
+    var imageFailed by remember(article.imageUrl) { mutableStateOf(false) }
 
     Column(
         modifier = modifier
@@ -56,23 +64,21 @@ fun TopStoryCard(
             .padding(horizontal = 16.dp, vertical = 14.dp)
             .testTag("top_story_card")
     ) {
-        // Real feed image only — never invent placeholder artwork
-        if (!article.imageUrl.isNullOrBlank()) {
-            SubcomposeAsyncImage(
-                model = article.imageUrl,
+        if (!article.imageUrl.isNullOrBlank() && !imageFailed) {
+            val request = remember(article.imageUrl) {
+                ImageRequest.Builder(context)
+                    .data(article.imageUrl)
+                    .crossfade(180)
+                    .memoryCachePolicy(CachePolicy.ENABLED)
+                    .diskCachePolicy(CachePolicy.ENABLED)
+                    .size(1200, 675)
+                    .build()
+            }
+            AsyncImage(
+                model = request,
                 contentDescription = article.title,
                 contentScale = ContentScale.Crop,
-                loading = {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .aspectRatio(16f / 9f)
-                            .background(colors.surfaceAlt)
-                    )
-                },
-                error = {
-                    // Omit cleanly if feed image fails to load
-                },
+                onError = { imageFailed = true },
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(16f / 9f)
@@ -82,7 +88,6 @@ fun TopStoryCard(
             Spacer(modifier = Modifier.height(12.dp))
         }
 
-        // Kicker: Category label
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -125,7 +130,9 @@ fun TopStoryCard(
 
         if (article.alsoReportedBy.isNotEmpty()) {
             Spacer(modifier = Modifier.height(8.dp))
-            val otherNames = article.alsoReportedBy.joinToString(", ") { it.sourceName }
+            val otherNames = remember(article.alsoReportedBy) {
+                article.alsoReportedBy.joinToString(", ") { it.sourceName }
+            }
             Text(
                 text = stringResource(R.string.also_reported_by, otherNames),
                 style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
@@ -154,6 +161,8 @@ fun ArticleRowCard(
     modifier: Modifier = Modifier
 ) {
     val colors = EditorialTheme.colors
+    val context = LocalContext.current
+    var imageFailed by remember(article.imageUrl) { mutableStateOf(false) }
 
     Column(
         modifier = modifier
@@ -196,14 +205,21 @@ fun ArticleRowCard(
                 }
             }
 
-            if (!article.imageUrl.isNullOrBlank()) {
-                SubcomposeAsyncImage(
-                    model = article.imageUrl,
+            if (!article.imageUrl.isNullOrBlank() && !imageFailed) {
+                val request = remember(article.imageUrl) {
+                    ImageRequest.Builder(context)
+                        .data(article.imageUrl)
+                        .crossfade(150)
+                        .memoryCachePolicy(CachePolicy.ENABLED)
+                        .diskCachePolicy(CachePolicy.ENABLED)
+                        .size(288, 222)
+                        .build()
+                }
+                AsyncImage(
+                    model = request,
                     contentDescription = article.title,
                     contentScale = ContentScale.Crop,
-                    error = {
-                        // Hide cleanly on failure
-                    },
+                    onError = { imageFailed = true },
                     modifier = Modifier
                         .width(96.dp)
                         .height(74.dp)
@@ -215,7 +231,9 @@ fun ArticleRowCard(
 
         if (article.alsoReportedBy.isNotEmpty()) {
             Spacer(modifier = Modifier.height(6.dp))
-            val otherNames = article.alsoReportedBy.joinToString(", ") { it.sourceName }
+            val otherNames = remember(article.alsoReportedBy) {
+                article.alsoReportedBy.joinToString(", ") { it.sourceName }
+            }
             Text(
                 text = stringResource(R.string.also_reported_by, otherNames),
                 style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
@@ -242,16 +260,17 @@ private fun ArticleMetaRow(
     onShareClick: () -> Unit
 ) {
     val colors = EditorialTheme.colors
+    val metaText = remember(article.sourceName, article.publishedAtMs) {
+        "${article.sourceName} · ${TimeFormatter.relativeTime(article.publishedAtMs)}"
+    }
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
         Text(
-            text = "${article.sourceName} · ${TimeFormatter.relativeTime(article.publishedAtMs)}",
-            style = MaterialTheme.typography.bodySmall.copy(
-                fontWeight = FontWeight.Medium
-            ),
+            text = metaText,
+            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
             color = colors.inkMeta,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,

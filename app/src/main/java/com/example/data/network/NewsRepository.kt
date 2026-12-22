@@ -10,6 +10,7 @@ import com.example.data.model.NewsCategory
 import com.example.data.model.NewsSourceConfig
 import com.example.data.model.SourceRef
 import com.example.data.model.SourceStatus
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -19,6 +20,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
@@ -48,13 +50,14 @@ class NewsRepository(
     )
 
     private val feedCache = ConcurrentHashMap<String, CachedFeedMeta>()
-    private val fetchSemaphore = Semaphore(6)
+    private val fetchSemaphore = Semaphore(8)
 
     companion object {
         fun createDefaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(12, TimeUnit.SECONDS)
-            .writeTimeout(10, TimeUnit.SECONDS)
+            .connectionPool(ConnectionPool(12, 5, TimeUnit.MINUTES))
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .writeTimeout(6, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .retryOnConnectionFailure(true)
@@ -114,25 +117,21 @@ class NewsRepository(
     }
 
     suspend fun toggleBookmark(article: Article) {
-        if (article.isBookmarked) {
-            dao.deleteBookmark(article.id)
-        } else {
-            dao.insertBookmark(
-                BookmarkEntity(
-                    id = article.id,
-                    title = article.title,
-                    excerpt = article.excerpt,
-                    link = article.link,
-                    imageUrl = article.imageUrl,
-                    sourceId = article.sourceId,
-                    sourceName = article.sourceName,
-                    alsoReportedBySerialized = serializeSourceRefs(article.alsoReportedBy),
-                    publishedAtMs = article.publishedAtMs,
-                    categoryName = article.category.name,
-                    savedAtMs = System.currentTimeMillis()
-                )
+        dao.toggleBookmarkAtomic(
+            BookmarkEntity(
+                id = article.id,
+                title = article.title,
+                excerpt = article.excerpt,
+                link = article.link,
+                imageUrl = article.imageUrl,
+                sourceId = article.sourceId,
+                sourceName = article.sourceName,
+                alsoReportedBySerialized = serializeSourceRefs(article.alsoReportedBy),
+                publishedAtMs = article.publishedAtMs,
+                categoryName = article.category.name,
+                savedAtMs = System.currentTimeMillis()
             )
-        }
+        )
     }
 
     fun initialSourceStatuses(): List<SourceStatus> = NewsSourcesConfig.sources.map { source ->
@@ -247,8 +246,7 @@ class NewsRepository(
                     isPakistan = article.isPakistan
                 )
             }
-            dao.insertCachedArticles(entities)
-            dao.pruneCachedArticles(entities.map { it.id })
+            dao.replaceCachedArticles(entities)
         }
 
         val activeCount = NewsSourcesConfig.activeFeeds.size
@@ -350,6 +348,13 @@ class NewsRepository(
                         latencyMs = latency,
                         errorMessage = "Feed returned no readable entries"
                     )
+                    feedCache[source.id] = CachedFeedMeta(
+                        items = cached?.items ?: emptyList(),
+                        lastFetchedMs = System.currentTimeMillis(),
+                        etag = cached?.etag,
+                        lastModified = cached?.lastModified,
+                        lastStatus = errorStatus
+                    )
                     return@withPermit errorStatus
                 }
 
@@ -375,6 +380,8 @@ class NewsRepository(
                 )
                 status
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             val latency = System.currentTimeMillis() - startMs
             val errorStatus = SourceStatus(
@@ -388,6 +395,13 @@ class NewsRepository(
                 lastCheckedMs = System.currentTimeMillis(),
                 latencyMs = latency,
                 errorMessage = e.localizedMessage?.take(90) ?: e.javaClass.simpleName
+            )
+            feedCache[source.id] = CachedFeedMeta(
+                items = cached?.items ?: emptyList(),
+                lastFetchedMs = System.currentTimeMillis(),
+                etag = cached?.etag,
+                lastModified = cached?.lastModified,
+                lastStatus = errorStatus
             )
             errorStatus
         }

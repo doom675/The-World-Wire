@@ -37,14 +37,21 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil.Coil
+import coil.ImageLoader
+import coil.disk.DiskCache
+import coil.memory.MemoryCache
 import com.example.data.model.AppDestination
 import com.example.data.model.Article
 import com.example.ui.WorldWireViewModel
@@ -64,6 +71,24 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
+        // Configure shared Coil ImageLoader once with tuned RAM + disk cache and shared OkHttpClient
+        val imageLoader = ImageLoader.Builder(applicationContext)
+            .okHttpClient(viewModel.sharedHttpClient)
+            .memoryCache {
+                MemoryCache.Builder(applicationContext)
+                    .maxSizePercent(0.25)
+                    .build()
+            }
+            .diskCache {
+                DiskCache.Builder()
+                    .directory(applicationContext.cacheDir.resolve("image_cache"))
+                    .maxSizeBytes(50L * 1024L * 1024L)
+                    .build()
+            }
+            .respectCacheHeaders(false)
+            .build()
+        Coil.setImageLoader(imageLoader)
+
         setContent {
             val isDarkMode by viewModel.isDarkMode.collectAsStateWithLifecycle()
             WorldWireTheme(darkTheme = isDarkMode) {
@@ -82,20 +107,27 @@ private fun WorldWireApp(
     isDarkMode: Boolean
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val filteredArticles by viewModel.filteredArticles.collectAsStateWithLifecycle()
     val bookmarks by viewModel.bookmarks.collectAsStateWithLifecycle()
     val colors = EditorialTheme.colors
 
-    val filteredArticles = remember(
-        uiState.articles,
-        uiState.selectedCategory,
-        uiState.searchQuery,
-        uiState.selectedSourceFilter
-    ) {
-        viewModel.filteredArticles(uiState)
+    // Pause live WebSocket & polling loops cleanly when app goes to background
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> viewModel.onAppForeground()
+                Lifecycle.Event.ON_STOP -> viewModel.onAppBackground()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
     }
 
-    // Back handler returns from secondary tabs or closes search cleanly
     BackHandler(
         enabled = uiState.selectedTab != AppDestination.FEED || uiState.isSearchActive
     ) {
@@ -286,7 +318,7 @@ private fun WorldWireApp(
                 Column(modifier = Modifier.weight(1f)) {
                     EditorialMasthead(
                         lastUpdatedMs = uiState.lastUpdatedMs,
-                        nowMs = uiState.nowMs,
+                        liveClockMs = viewModel.liveClockMs,
                         isRefreshing = uiState.isRefreshing,
                         isDarkMode = isDarkMode,
                         showFeedActions = uiState.selectedTab == AppDestination.FEED,
@@ -299,6 +331,7 @@ private fun WorldWireApp(
                         AppDestination.FEED -> FeedScreen(
                             uiState = uiState,
                             articles = filteredArticles,
+                            liveClockMs = viewModel.liveClockMs,
                             onCategorySelected = { viewModel.selectCategory(it) },
                             onSearchQueryChange = { viewModel.updateSearchQuery(it) },
                             onCloseSearch = { viewModel.toggleSearchActive(false) },

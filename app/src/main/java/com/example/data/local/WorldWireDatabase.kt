@@ -1,5 +1,6 @@
 package com.example.data.local
 
+import android.content.Context
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
@@ -9,7 +10,7 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
-import android.content.Context
+import androidx.room.Transaction
 import kotlinx.coroutines.flow.Flow
 
 @Entity(tableName = "bookmarks")
@@ -51,6 +52,9 @@ interface WorldWireDao {
     @Query("SELECT id FROM bookmarks")
     fun observeBookmarkIds(): Flow<List<String>>
 
+    @Query("SELECT EXISTS(SELECT 1 FROM bookmarks WHERE id = :id)")
+    suspend fun isBookmarked(id: String): Boolean
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertBookmark(bookmark: BookmarkEntity)
 
@@ -65,6 +69,24 @@ interface WorldWireDao {
 
     @Query("DELETE FROM cached_articles WHERE id NOT IN (:keepIds)")
     suspend fun pruneCachedArticles(keepIds: List<String>)
+
+    @Transaction
+    suspend fun replaceCachedArticles(articles: List<CachedArticleEntity>) {
+        if (articles.isEmpty()) return
+        insertCachedArticles(articles)
+        pruneCachedArticles(articles.map { it.id })
+    }
+
+    @Transaction
+    suspend fun toggleBookmarkAtomic(entity: BookmarkEntity): Boolean {
+        return if (isBookmarked(entity.id)) {
+            deleteBookmark(entity.id)
+            false
+        } else {
+            insertBookmark(entity)
+            true
+        }
+    }
 }
 
 @Database(

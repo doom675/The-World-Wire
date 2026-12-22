@@ -1,5 +1,6 @@
 package com.example.data.network
 
+import com.example.data.config.NewsSourcesConfig
 import com.example.data.model.Article
 import com.example.data.model.NewsCategory
 import com.example.data.model.SourceRef
@@ -12,6 +13,13 @@ object StoryDeduplicator {
 
     private const val DEDUP_WINDOW_MS = 36L * 60L * 60L * 1000L
 
+    private val nonAlnumRegex = Regex("[^a-z0-9\\s]")
+    private val whitespaceRegex = Regex("\\s+")
+
+    private val sha256ThreadLocal = object : ThreadLocal<MessageDigest>() {
+        override fun initialValue(): MessageDigest = MessageDigest.getInstance("SHA-256")
+    }
+
     private val stopWords = setOf(
         "the", "a", "an", "and", "or", "but", "in", "on", "at", "to", "for", "of", "with",
         "by", "from", "as", "is", "was", "are", "were", "be", "been", "has", "have", "had",
@@ -22,124 +30,147 @@ object StoryDeduplicator {
         "reports", "amid", "just", "first", "than", "their", "they", "his", "her"
     )
 
-    private val pakistanKeywords = listOf(
-        "pakistan", "islamabad", "karachi", "lahore", "rawalpindi", "peshawar", "quetta",
-        "punjab", "sindh", "balochistan", "khyber", "kp ", "shehbaz", "imran khan", "asif zardari",
-        "psx", "kse-100", "kse100", "state bank of pakistan", "sbp", "fbr", "pti", "pml-n", "ppp",
-        "rupee", "cpec", "imf pakistan", "gwadar", "ispr", "pcb"
+    private val pakistanRegex = Regex(
+        "\\b(pakistan|pakistani|islamabad|karachi|lahore|rawalpindi|peshawar|quetta|punjab|sindh|" +
+            "balochistan|khyber|kp|shehbaz|imran khan|asif zardari|psx|kse-100|kse100|" +
+            "state bank of pakistan|sbp|fbr|pti|pml-n|ppp|rupee|cpec|gwadar|ispr|pcb)\\b"
     )
 
-    private val warKeywords = listOf(
-        "war", "conflict", "airstrike", "airstrikes", "missile", "missiles", "strike", "strikes",
-        "troops", "military", "army", "ceasefire", "hostage", "gaza", "ukraine", "russia",
-        "israel", "hamas", "hezbollah", "iran", "yemen", "houthi", "sudan", "nato", "artillery",
-        "bombing", "shelling", "drone attack", "frontline", "combat", "offensive", "killed in"
+    private val warRegex = Regex(
+        "\\b(war|conflict|airstrike|airstrikes|missile|missiles|strike|strikes|troops|military|" +
+            "army|ceasefire|hostage|hostages|gaza|ukraine|russia|israel|hamas|hezbollah|iran|" +
+            "yemen|houthi|sudan|nato|artillery|bombing|shelling|drone attack|frontline|combat|" +
+            "offensive|killed in)\\b"
     )
 
-    private val cryptoKeywords = listOf(
-        "bitcoin", "btc", "ethereum", "eth", "crypto", "cryptocurrency", "blockchain", "solana",
-        "binance", "coinbase", "defi", "stablecoin", "token", "altcoin", "web3", "nft",
-        "sec crypto", "ripple", "xrp", "dogecoin", "halving", "etf inflow", "mining"
+    private val cryptoRegex = Regex(
+        "\\b(bitcoin|btc|ethereum|eth|crypto|cryptocurrency|blockchain|solana|binance|coinbase|" +
+            "defi|stablecoin|token|altcoin|web3|nft|ripple|xrp|dogecoin|halving|etf inflow|" +
+            "crypto mining)\\b"
     )
 
-    private val stocksKeywords = listOf(
-        "stock", "stocks", "wall street", "nasdaq", "s&p 500", "s&p", "dow jones", "ftse",
-        "nikkei", "psx", "kse-100", "kse100", "shares", "equity", "equities", "ipo",
-        "earnings", "dividend", "bull market", "bear market", "rally", "selloff", "investor",
-        "index", "indices", "treasury yield"
+    private val stocksRegex = Regex(
+        "\\b(stock|stocks|wall street|nasdaq|s&p 500|s&p|dow jones|ftse|nikkei|psx|kse-100|" +
+            "kse100|shares|equity|equities|ipo|earnings|dividend|bull market|bear market|" +
+            "rally|selloff|investor|investors|index|indices|treasury yield)\\b"
     )
 
-    private val economyKeywords = listOf(
-        "economy", "economic", "inflation", "gdp", "central bank", "interest rate", "rate cut",
-        "fed ", "federal reserve", "ecb", "imf", "world bank", "tariff", "tariffs", "recession",
-        "fiscal", "monetary", "deficit", "debt", "unemployment", "jobs report", "trade war",
-        "cpi", "ppi", "budget", "tax", "subsidy", "exports", "imports", "remittances"
+    private val economyRegex = Regex(
+        "\\b(economy|economic|inflation|gdp|central bank|interest rate|rate cut|fed|" +
+            "federal reserve|ecb|imf|world bank|tariff|tariffs|recession|fiscal|monetary|" +
+            "deficit|debt|unemployment|jobs report|trade war|cpi|ppi|budget|tax|subsidy|" +
+            "exports|imports|remittances)\\b"
     )
 
-    private val businessKeywords = listOf(
-        "business", "company", "corporate", "merger", "acquisition", "ceo", "revenue",
-        "profit", "loss", "startup", "tech giant", "apple", "google", "microsoft", "amazon",
-        "tesla", "nvidia", "oil", "opec", "energy", "bank", "banking", "deal", "billion",
-        "supply chain", "airline", "retail", "market"
+    private val businessRegex = Regex(
+        "\\b(business|company|corporate|merger|acquisition|ceo|revenue|profit|loss|startup|" +
+            "apple|google|microsoft|amazon|tesla|nvidia|oil|opec|energy|bank|banking|deal|" +
+            "billion|supply chain|airline|retail|market)\\b"
     )
 
     private data class Cluster(
         var primary: RawFeedItem,
+        var primaryPublisher: String,
         val tokens: Set<String>,
-        val members: MutableList<RawFeedItem>
+        val members: MutableList<RawFeedItem>,
+        val memberPublishers: MutableSet<String>
     )
 
     fun normalizeSourceName(name: String): String =
-        com.example.data.config.NewsSourcesConfig.normalizePublisherName(name)
+        NewsSourcesConfig.normalizePublisherName(name)
 
     fun mergeAndRank(rawItems: List<RawFeedItem>, bookmarkedIds: Set<String>): List<Article> {
-        // Sort newest first with preference for items carrying images and excerpts
         val sorted = rawItems.sortedWith(
             compareByDescending<RawFeedItem> { it.publishedAtMs }
                 .thenByDescending { it.imageUrl != null }
                 .thenByDescending { it.excerpt.length }
         )
 
-        val clusters = mutableListOf<Cluster>()
+        val clusters = ArrayList<Cluster>(sorted.size / 2 + 1)
 
         for (item in sorted) {
+            val itemPublisher = normalizeSourceName(item.source.name)
             val tokens = extractKeywords(item.title)
             if (tokens.size < 2) {
-                // Too short to reliably merge — keep as standalone if link unique
                 if (clusters.none { it.primary.link == item.link }) {
-                    clusters.add(Cluster(item, tokens, mutableListOf(item)))
+                    clusters.add(
+                        Cluster(
+                            primary = item,
+                            primaryPublisher = itemPublisher,
+                            tokens = tokens,
+                            members = mutableListOf(item),
+                            memberPublishers = mutableSetOf(itemPublisher)
+                        )
+                    )
                 }
                 continue
             }
 
-            val matchingCluster = clusters.firstOrNull { cluster ->
-                if (cluster.primary.link == item.link) return@firstOrNull true
-                if (abs(cluster.primary.publishedAtMs - item.publishedAtMs) > DEDUP_WINDOW_MS) {
-                    return@firstOrNull false
+            var matchingCluster: Cluster? = null
+            for (cluster in clusters) {
+                if (cluster.primary.link == item.link) {
+                    matchingCluster = cluster
+                    break
                 }
-                val similarity = jaccardSimilarity(tokens, cluster.tokens)
-                val sharedCount = tokens.intersect(cluster.tokens).size
-                similarity >= 0.42 || (sharedCount >= 4 && similarity >= 0.30)
+                if (abs(cluster.primary.publishedAtMs - item.publishedAtMs) > DEDUP_WINDOW_MS) {
+                    continue
+                }
+                val sharedCount = countShared(tokens, cluster.tokens)
+                if (sharedCount < 2) continue
+                val unionCount = tokens.size + cluster.tokens.size - sharedCount
+                val similarity = if (unionCount == 0) 0.0 else sharedCount.toDouble() / unionCount
+                if (similarity >= 0.42 || (sharedCount >= 4 && similarity >= 0.30)) {
+                    matchingCluster = cluster
+                    break
+                }
             }
 
             if (matchingCluster != null) {
-                // Avoid adding duplicate entries from the exact same normalized publisher
-                val itemPublisher = normalizeSourceName(item.source.name)
-                val alreadyHasPublisher = matchingCluster.members.any {
-                    normalizeSourceName(it.source.name) == itemPublisher
-                }
-                if (!alreadyHasPublisher) {
+                if (matchingCluster.memberPublishers.add(itemPublisher)) {
                     matchingCluster.members.add(item)
                 }
-                // Keep richer image or excerpt from matching reports
                 val current = matchingCluster.primary
+                var updatedPrimary = current
                 if (current.imageUrl == null && item.imageUrl != null) {
-                    matchingCluster.primary = current.copy(imageUrl = item.imageUrl)
+                    updatedPrimary = updatedPrimary.copy(imageUrl = item.imageUrl)
                 }
                 if (current.excerpt.length < 60 && item.excerpt.length > current.excerpt.length) {
-                    matchingCluster.primary = matchingCluster.primary.copy(excerpt = item.excerpt)
+                    updatedPrimary = updatedPrimary.copy(excerpt = item.excerpt)
                 }
-                if (item.publishedAtMs > matchingCluster.primary.publishedAtMs) {
-                    matchingCluster.primary = matchingCluster.primary.copy(publishedAtMs = item.publishedAtMs)
+                if (item.publishedAtMs > current.publishedAtMs) {
+                    updatedPrimary = updatedPrimary.copy(publishedAtMs = item.publishedAtMs)
                 }
+                matchingCluster.primary = updatedPrimary
             } else {
-                clusters.add(Cluster(item, tokens, mutableListOf(item)))
+                clusters.add(
+                    Cluster(
+                        primary = item,
+                        primaryPublisher = itemPublisher,
+                        tokens = tokens,
+                        members = mutableListOf(item),
+                        memberPublishers = mutableSetOf(itemPublisher)
+                    )
+                )
             }
         }
 
         return clusters.map { cluster ->
             val primary = cluster.primary
-            val primaryPublisher = normalizeSourceName(primary.source.name)
-            val otherSources = cluster.members
-                .filter { normalizeSourceName(it.source.name) != primaryPublisher }
-                .distinctBy { normalizeSourceName(it.source.name) }
-                .map {
-                    SourceRef(
-                        sourceId = it.source.id,
-                        sourceName = normalizeSourceName(it.source.name),
-                        link = it.link
+            val primaryPublisher = cluster.primaryPublisher
+            val seenOthers = mutableSetOf(primaryPublisher)
+            val otherSources = mutableListOf<SourceRef>()
+            for (member in cluster.members) {
+                val pub = normalizeSourceName(member.source.name)
+                if (seenOthers.add(pub)) {
+                    otherSources.add(
+                        SourceRef(
+                            sourceId = member.source.id,
+                            sourceName = pub,
+                            link = member.link
+                        )
                     )
                 }
+            }
 
             val categories = classifyCategories(primary, cluster.members)
             val id = stableId(primary.link)
@@ -165,9 +196,10 @@ object StoryDeduplicator {
     }
 
     fun rankForCategory(articles: List<Article>, category: NewsCategory): List<Article> {
-        val filtered = when (category) {
-            NewsCategory.TOP -> articles
-            else -> articles.filter { category in it.categories }
+        val filtered = if (category == NewsCategory.TOP) {
+            articles
+        } else {
+            articles.filter { category in it.categories }
         }
         return if (category == NewsCategory.TOP) {
             val now = System.currentTimeMillis()
@@ -184,35 +216,34 @@ object StoryDeduplicator {
     }
 
     private fun classifyCategories(primary: RawFeedItem, members: List<RawFeedItem>): Set<NewsCategory> {
-        val result = mutableSetOf<NewsCategory>(NewsCategory.TOP)
-        val combinedText = buildString {
+        val result = mutableSetOf(NewsCategory.TOP)
+        val combinedText = buildString(primary.title.length + primary.excerpt.length + 64) {
             append(primary.title).append(' ')
             append(primary.excerpt).append(' ')
-            append(primary.rawCategories.joinToString(" ")).append(' ')
-            members.forEach { append(it.source.defaultCategory.label).append(' ') }
+            for (cat in primary.rawCategories) append(cat).append(' ')
+            for (m in members) append(m.source.defaultCategory.label).append(' ')
         }.lowercase(Locale.ROOT)
 
-        // Add default categories from contributing sources
-        members.forEach { result.add(it.source.defaultCategory) }
+        for (member in members) {
+            result.add(member.source.defaultCategory)
+        }
 
-        if (primary.source.region == SourceRegion.PAKISTAN ||
-            pakistanKeywords.any { it in combinedText }
-        ) {
+        if (primary.source.region == SourceRegion.PAKISTAN || pakistanRegex.containsMatchIn(combinedText)) {
             result.add(NewsCategory.PAKISTAN)
         }
-        if (warKeywords.any { it in combinedText }) {
+        if (warRegex.containsMatchIn(combinedText)) {
             result.add(NewsCategory.WAR_CONFLICT)
         }
-        if (cryptoKeywords.any { it in combinedText }) {
+        if (cryptoRegex.containsMatchIn(combinedText)) {
             result.add(NewsCategory.CRYPTO)
         }
-        if (stocksKeywords.any { it in combinedText }) {
+        if (stocksRegex.containsMatchIn(combinedText)) {
             result.add(NewsCategory.STOCKS)
         }
-        if (economyKeywords.any { it in combinedText }) {
+        if (economyRegex.containsMatchIn(combinedText)) {
             result.add(NewsCategory.ECONOMY)
         }
-        if (businessKeywords.any { it in combinedText }) {
+        if (businessRegex.containsMatchIn(combinedText)) {
             result.add(NewsCategory.BUSINESS)
         }
         if (primary.source.region == SourceRegion.GLOBAL &&
@@ -224,23 +255,31 @@ object StoryDeduplicator {
     }
 
     private fun extractKeywords(title: String): Set<String> {
-        val cleaned = title
-            .lowercase(Locale.ROOT)
-            .replace(Regex("[^a-z0-9\\s]"), " ")
-        return cleaned.split(Regex("\\s+"))
-            .filter { it.length >= 3 && it !in stopWords }
-            .toSet()
+        val cleaned = nonAlnumRegex.replace(title.lowercase(Locale.ROOT), " ")
+        return whitespaceRegex.split(cleaned)
+            .filterTo(HashSet()) { it.length >= 3 && it !in stopWords }
     }
 
-    private fun jaccardSimilarity(a: Set<String>, b: Set<String>): Double {
-        if (a.isEmpty() || b.isEmpty()) return 0.0
-        val intersection = a.intersect(b).size.toDouble()
-        val union = a.union(b).size.toDouble()
-        return if (union == 0.0) 0.0 else intersection / union
+    private fun countShared(a: Set<String>, b: Set<String>): Int {
+        val (small, large) = if (a.size <= b.size) a to b else b to a
+        var count = 0
+        for (item in small) {
+            if (item in large) count++
+        }
+        return count
     }
 
     private fun stableId(input: String): String {
-        val bytes = MessageDigest.getInstance("SHA-256").digest(input.toByteArray())
-        return bytes.take(12).joinToString("") { "%02x".format(it) }
+        val digest = sha256ThreadLocal.get() ?: MessageDigest.getInstance("SHA-256")
+        digest.reset()
+        val bytes = digest.digest(input.toByteArray())
+        val sb = StringBuilder(24)
+        for (i in 0 until 12) {
+            val v = bytes[i].toInt() and 0xFF
+            sb.append(HEX[v ushr 4]).append(HEX[v and 0x0F])
+        }
+        return sb.toString()
     }
+
+    private val HEX = charArrayOf('0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f')
 }

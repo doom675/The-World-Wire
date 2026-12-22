@@ -73,11 +73,16 @@ import com.example.ui.components.MarketsStrip
 import com.example.ui.components.TopStoryCard
 import com.example.ui.theme.EditorialTheme
 
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.StateFlow
+import androidx.compose.runtime.getValue
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FeedScreen(
     uiState: WorldWireUiState,
     articles: List<Article>,
+    liveClockMs: StateFlow<Long>,
     onCategorySelected: (NewsCategory) -> Unit,
     onSearchQueryChange: (String) -> Unit,
     onCloseSearch: () -> Unit,
@@ -108,7 +113,7 @@ fun FeedScreen(
             MarketsStrip(
                 quotes = uiState.markets,
                 isCryptoStreaming = uiState.isCryptoStreaming,
-                nowMs = uiState.nowMs
+                liveClockMs = liveClockMs
             )
 
             CategoryTabsBar(
@@ -117,60 +122,13 @@ fun FeedScreen(
                 onCategorySelected = onCategorySelected
             )
 
-            // Per-segment real-time freshness bar
-            val segmentUpdatedMs = uiState.categoryLastUpdatedMs[uiState.selectedCategory]
-                ?: uiState.lastUpdatedMs
-            val isSegmentRefreshing = uiState.activeCategoryRefreshing == uiState.selectedCategory ||
-                uiState.isRefreshing
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(colors.surfaceAlt.copy(alpha = 0.6f))
-                    .padding(horizontal = 16.dp, vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    if (isSegmentRefreshing) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(10.dp),
-                            strokeWidth = 1.5.dp,
-                            color = colors.accentRed
-                        )
-                    } else {
-                        Box(
-                            modifier = Modifier
-                                .size(6.dp)
-                                .background(
-                                    color = colors.marketGain,
-                                    shape = androidx.compose.foundation.shape.CircleShape
-                                )
-                        )
-                    }
-                    Text(
-                        text = "${uiState.selectedCategory.label.uppercase()} · ${articles.size} stories",
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.5.sp
-                        ),
-                        color = colors.inkPrimary
-                    )
-                }
-
-                Text(
-                    text = when {
-                        isSegmentRefreshing -> "Syncing live…"
-                        segmentUpdatedMs > 0L -> "Live · ${com.example.util.TimeFormatter.relativeTime(segmentUpdatedMs, uiState.nowMs)}"
-                        else -> "Waiting for feed…"
-                    },
-                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                    color = colors.inkMeta
-                )
-            }
+            SegmentFreshnessBar(
+                category = uiState.selectedCategory,
+                storyCount = articles.size,
+                updatedAtMs = uiState.categoryLastUpdatedMs[uiState.selectedCategory] ?: uiState.lastUpdatedMs,
+                isSyncing = uiState.activeCategoryRefreshing == uiState.selectedCategory || uiState.isRefreshing,
+                liveClockMs = liveClockMs
+            )
             HorizontalDivider(thickness = 0.75.dp, color = colors.divider)
 
             // Expandable Search Input
@@ -591,5 +549,68 @@ private fun EmptyEditionState(hasFilters: Boolean, onClearFilters: () -> Unit) {
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SegmentFreshnessBar(
+    category: NewsCategory,
+    storyCount: Int,
+    updatedAtMs: Long,
+    isSyncing: Boolean,
+    liveClockMs: StateFlow<Long>
+) {
+    val colors = EditorialTheme.colors
+    // Isolated clock read: only this compact row updates each second
+    val nowMs by liveClockMs.collectAsStateWithLifecycle()
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colors.surfaceAlt.copy(alpha = 0.6f))
+            .padding(horizontal = 16.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            if (isSyncing) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(10.dp),
+                    strokeWidth = 1.5.dp,
+                    color = colors.accentRed
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .background(
+                            color = colors.marketGain,
+                            shape = androidx.compose.foundation.shape.CircleShape
+                        )
+                )
+            }
+            Text(
+                text = "${category.label.uppercase()} · $storyCount stories",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.5.sp
+                ),
+                color = colors.inkPrimary
+            )
+        }
+
+        Text(
+            text = when {
+                isSyncing -> "Syncing live…"
+                updatedAtMs > 0L -> "Live · ${com.example.util.TimeFormatter.relativeTime(updatedAtMs, nowMs)}"
+                else -> "Waiting for feed…"
+            },
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+            color = colors.inkMeta
+        )
     }
 }

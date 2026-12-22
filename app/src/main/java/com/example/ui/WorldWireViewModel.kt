@@ -16,6 +16,7 @@ import com.example.data.network.MarketRepository
 import com.example.data.network.NewsRepository
 import com.example.data.network.PlaceholderAiSummaryRepository
 import com.example.data.network.StoryDeduplicator
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -23,10 +24,15 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 data class WorldWireUiState(
     val selectedTab: AppDestination = AppDestination.FEED,
@@ -47,13 +53,19 @@ data class WorldWireUiState(
     val isInitialLoading: Boolean = true,
     val isRefreshing: Boolean = false,
     val lastUpdatedMs: Long = 0L,
-    val nowMs: Long = System.currentTimeMillis(),
     val successfulSourcesCount: Int = 0,
     val totalActiveSourcesCount: Int = 0,
     val errorMessage: String? = null,
     val selectedArticle: Article? = null,
     val summaryState: SummaryState = SummaryState.Idle,
     val scrollToTopSignal: Int = 0
+)
+
+private data class FilterCriteria(
+    val articles: List<Article>,
+    val category: NewsCategory,
+    val query: String,
+    val sourceFilter: String?
 )
 
 class WorldWireViewModel(application: Application) : AndroidViewModel(application) {
@@ -64,6 +76,8 @@ class WorldWireViewModel(application: Application) : AndroidViewModel(applicatio
     private val themePreferences = ThemePreferences(application)
     private val aiSummaryRepository: AiSummaryRepository = PlaceholderAiSummaryRepository()
 
+    val sharedHttpClient get() = newsRepository.httpClient
+
     private val _uiState = MutableStateFlow(
         WorldWireUiState(
             sourceStatuses = newsRepository.initialSourceStatuses()
@@ -71,25 +85,66 @@ class WorldWireViewModel(application: Application) : AndroidViewModel(applicatio
     )
     val uiState: StateFlow<WorldWireUiState> = _uiState.asStateFlow()
 
+    // Dedicated clock flow collected ONLY inside tiny timestamp leaf composables
+    // so the entire feed and LazyColumn NEVER recompose every second.
+    private val _liveClockMs = MutableStateFlow(System.currentTimeMillis())
+    val liveClockMs: StateFlow<Long> = _liveClockMs.asStateFlow()
+
     val isDarkMode: StateFlow<Boolean> = themePreferences.isDarkMode
         .stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
     val bookmarks: StateFlow<List<Article>> = newsRepository.observeBookmarks()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    // Filtering and Top ranking run completely off the main thread on Dispatchers.Default.
+    val filteredArticles: StateFlow<List<Article>> = _uiState
+        .map { state ->
+            FilterCriteria(
+                articles = state.articles,
+                category = state.selectedCategory,
+                query = state.searchQuery,
+                sourceFilter = state.selectedSourceFilter
+            )
+        }
+        .distinctUntilChanged()
+        .map { criteria ->
+            val ranked = StoryDeduplicator.rankForCategory(criteria.articles, criteria.category)
+            val query = criteria.query.trim().lowercase()
+            val sourceFilter = criteria.sourceFilter
+            if (query.isEmpty() && sourceFilter == null) {
+                ranked
+            } else {
+                ranked.filter { article ->
+                    val matchesSource = sourceFilter == null ||
+                        article.sourceName.equals(sourceFilter, ignoreCase = true) ||
+                        article.alsoReportedBy.any { it.sourceName.equals(sourceFilter, ignoreCase = true) }
+
+                    val matchesQuery = query.isEmpty() ||
+                        article.title.lowercase().contains(query) ||
+                        article.excerpt.lowercase().contains(query) ||
+                        article.sourceName.lowercase().contains(query) ||
+                        article.alsoReportedBy.any { it.sourceName.lowercase().contains(query) }
+
+                    matchesSource && matchesQuery
+                }
+            }
+        }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     private val _bookmarkIds = MutableStateFlow<Set<String>>(emptySet())
+    private val refreshMutex = Mutex()
     private var newsPollingJob: Job? = null
     private var marketPollingJob: Job? = null
     private var cryptoStreamJob: Job? = null
     private var clockTickJob: Job? = null
     private var segmentRefreshJob: Job? = null
     private var summaryJob: Job? = null
+    private var isForeground = false
+    private var hasCompletedInitialLoad = false
 
     init {
         observeLocalData()
-        startClockTicker()
-        startLiveMarkets()
-        startLiveNewsLoop()
     }
 
     private fun observeLocalData() {
@@ -98,15 +153,21 @@ class WorldWireViewModel(application: Application) : AndroidViewModel(applicatio
                 _bookmarkIds.value = ids
                 _uiState.update { state ->
                     state.copy(
-                        articles = state.articles.map { it.copy(isBookmarked = it.id in ids) },
-                        pendingNewArticles = state.pendingNewArticles.map { it.copy(isBookmarked = it.id in ids) },
-                        selectedArticle = state.selectedArticle?.let { it.copy(isBookmarked = it.id in ids) }
+                        articles = state.articles.map {
+                            if (it.isBookmarked == (it.id in ids)) it else it.copy(isBookmarked = it.id in ids)
+                        },
+                        pendingNewArticles = state.pendingNewArticles.map {
+                            if (it.isBookmarked == (it.id in ids)) it else it.copy(isBookmarked = it.id in ids)
+                        },
+                        selectedArticle = state.selectedArticle?.let {
+                            if (it.isBookmarked == (it.id in ids)) it else it.copy(isBookmarked = it.id in ids)
+                        }
                     )
                 }
             }
         }
 
-        // Load cached articles immediately for instant cold start while live feeds fetch
+        // Instant cold-start hydration from Room cache while live network requests run
         viewModelScope.launch {
             combine(
                 newsRepository.observeCachedArticles(),
@@ -126,24 +187,34 @@ class WorldWireViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    /**
-     * 1-second UI clock ticker so "Updated 4s ago" and live market timestamps tick in real time.
-     */
+    fun onAppForeground() {
+        if (isForeground) return
+        isForeground = true
+        _liveClockMs.value = System.currentTimeMillis()
+        startClockTicker()
+        startLiveMarkets()
+        startLiveNewsLoop()
+    }
+
+    fun onAppBackground() {
+        isForeground = false
+        clockTickJob?.cancel()
+        cryptoStreamJob?.cancel()
+        marketPollingJob?.cancel()
+        newsPollingJob?.cancel()
+        segmentRefreshJob?.cancel()
+    }
+
     private fun startClockTicker() {
         clockTickJob?.cancel()
         clockTickJob = viewModelScope.launch {
             while (isActive) {
                 delay(1_000L)
-                _uiState.update { it.copy(nowMs = System.currentTimeMillis()) }
+                _liveClockMs.value = System.currentTimeMillis()
             }
         }
     }
 
-    /**
-     * Independent real-time markets pipeline:
-     * 1. Opens Binance WebSocket stream for sub-second BTC & ETH ticks (with auto-reconnect)
-     * 2. Polls equities/commodities/FX every 20 seconds (and crypto REST fallback every 10s if WS drops)
-     */
     private fun startLiveMarkets() {
         cryptoStreamJob?.cancel()
         cryptoStreamJob = viewModelScope.launch {
@@ -161,17 +232,15 @@ class WorldWireViewModel(application: Application) : AndroidViewModel(applicatio
                         }
                     }
                 } catch (_: Exception) {
-                    // Handled below via reconnect backoff & REST fallback
+                    // Handled cleanly via reconnect backoff + REST fallback
                 }
                 _uiState.update { it.copy(isCryptoStreaming = false) }
-                // Back off before attempting WebSocket reconnect
                 delay(if (receivedAny) 3_000L else 12_000L)
             }
         }
 
         marketPollingJob?.cancel()
         marketPollingJob = viewModelScope.launch {
-            // Immediate snapshot for all 7 instruments
             val initial = marketRepository.fetchAllMarkets(_uiState.value.markets)
             _uiState.update { state ->
                 state.copy(
@@ -184,7 +253,6 @@ class WorldWireViewModel(application: Application) : AndroidViewModel(applicatio
             while (isActive) {
                 delay(10_000L)
                 tick++
-                // If WebSocket isn't streaming live crypto ticks, poll crypto REST every 10s
                 if (!_uiState.value.isCryptoStreaming) {
                     val cryptoFresh = marketRepository.fetchCryptoSnapshot(_uiState.value.markets)
                     _uiState.update { state ->
@@ -196,7 +264,6 @@ class WorldWireViewModel(application: Application) : AndroidViewModel(applicatio
                         )
                     }
                 }
-                // Refresh equities, commodities (Gold/Oil), and USD/PKR every 20s
                 if (tick % 2 == 0) {
                     val nonCryptoFresh = marketRepository.fetchEquitiesCommoditiesFx(_uiState.value.markets)
                     _uiState.update { state ->
@@ -212,13 +279,14 @@ class WorldWireViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    /**
-     * Independent real-time news loop across every segment, refreshing every 45 seconds.
-     */
     private fun startLiveNewsLoop() {
         newsPollingJob?.cancel()
         newsPollingJob = viewModelScope.launch {
-            performFullNewsRefresh(isBackgroundPoll = false, forceBypassRateLimit = true)
+            performFullNewsRefresh(
+                isBackgroundPoll = hasCompletedInitialLoad,
+                forceBypassRateLimit = !hasCompletedInitialLoad
+            )
+            hasCompletedInitialLoad = true
             while (isActive) {
                 delay(45_000L)
                 performFullNewsRefresh(isBackgroundPoll = true, forceBypassRateLimit = false)
@@ -246,46 +314,59 @@ class WorldWireViewModel(application: Application) : AndroidViewModel(applicatio
         isBackgroundPoll: Boolean,
         forceBypassRateLimit: Boolean
     ) {
-        _uiState.update { it.copy(isRefreshing = true, errorMessage = null) }
+        if (!refreshMutex.tryLock()) return
+        try {
+            _uiState.update { it.copy(isRefreshing = true, errorMessage = null) }
 
-        val result = newsRepository.refreshAllFeeds(
-            bookmarkedIds = _bookmarkIds.value,
-            forceBypassRateLimit = forceBypassRateLimit
-        )
-
-        val now = result.fetchedAtMs
-        val updatedCatTimes = NewsCategory.entries.associateWith { now }
-        applyFeedResult(
-            articles = result.articles,
-            statuses = result.sourceStatuses,
-            successfulCount = result.successfulSourcesCount,
-            totalActiveCount = result.totalActiveSourcesCount,
-            fetchedAtMs = now,
-            updatedCategories = updatedCatTimes,
-            isBackgroundPoll = isBackgroundPoll
-        )
-    }
-
-    private fun refreshSegmentInRealTime(category: NewsCategory) {
-        segmentRefreshJob?.cancel()
-        segmentRefreshJob = viewModelScope.launch {
-            _uiState.update { it.copy(activeCategoryRefreshing = category) }
-            val result = newsRepository.refreshCategoryFeeds(
-                category = category,
+            val result = newsRepository.refreshAllFeeds(
                 bookmarkedIds = _bookmarkIds.value,
-                forceBypassRateLimit = false
+                forceBypassRateLimit = forceBypassRateLimit
             )
+
             val now = result.fetchedAtMs
+            val updatedCatTimes = NewsCategory.entries.associateWith { now }
             applyFeedResult(
                 articles = result.articles,
                 statuses = result.sourceStatuses,
                 successfulCount = result.successfulSourcesCount,
                 totalActiveCount = result.totalActiveSourcesCount,
                 fetchedAtMs = now,
-                updatedCategories = mapOf(category to now),
-                isBackgroundPoll = true
+                updatedCategories = updatedCatTimes,
+                isBackgroundPoll = isBackgroundPoll
             )
-            _uiState.update { it.copy(activeCategoryRefreshing = null) }
+        } finally {
+            _uiState.update { it.copy(isRefreshing = false) }
+            refreshMutex.unlock()
+        }
+    }
+
+    private fun refreshSegmentInRealTime(category: NewsCategory) {
+        segmentRefreshJob?.cancel()
+        segmentRefreshJob = viewModelScope.launch {
+            _uiState.update { it.copy(activeCategoryRefreshing = category) }
+            try {
+                val result = newsRepository.refreshCategoryFeeds(
+                    category = category,
+                    bookmarkedIds = _bookmarkIds.value,
+                    forceBypassRateLimit = false
+                )
+                val now = result.fetchedAtMs
+                applyFeedResult(
+                    articles = result.articles,
+                    statuses = result.sourceStatuses,
+                    successfulCount = result.successfulSourcesCount,
+                    totalActiveCount = result.totalActiveSourcesCount,
+                    fetchedAtMs = now,
+                    updatedCategories = mapOf(category to now),
+                    isBackgroundPoll = true
+                )
+            } finally {
+                _uiState.update { state ->
+                    if (state.activeCategoryRefreshing == category) {
+                        state.copy(activeCategoryRefreshing = null)
+                    } else state
+                }
+            }
         }
     }
 
@@ -304,7 +385,6 @@ class WorldWireViewModel(application: Application) : AndroidViewModel(applicatio
                 state.copy(
                     sourceStatuses = statuses,
                     isInitialLoading = false,
-                    isRefreshing = false,
                     lastUpdatedMs = fetchedAtMs,
                     successfulSourcesCount = successfulCount,
                     totalActiveSourcesCount = totalActiveCount,
@@ -336,7 +416,6 @@ class WorldWireViewModel(application: Application) : AndroidViewModel(applicatio
                         categoryLastUpdatedMs = mergedCategoryTimes,
                         sourceStatuses = statuses,
                         isInitialLoading = false,
-                        isRefreshing = false,
                         lastUpdatedMs = fetchedAtMs,
                         successfulSourcesCount = successfulCount,
                         totalActiveSourcesCount = totalActiveCount,
@@ -349,7 +428,6 @@ class WorldWireViewModel(application: Application) : AndroidViewModel(applicatio
                         categoryLastUpdatedMs = mergedCategoryTimes,
                         sourceStatuses = statuses,
                         isInitialLoading = false,
-                        isRefreshing = false,
                         lastUpdatedMs = fetchedAtMs,
                         successfulSourcesCount = successfulCount,
                         totalActiveSourcesCount = totalActiveCount,
@@ -367,7 +445,6 @@ class WorldWireViewModel(application: Application) : AndroidViewModel(applicatio
                     categoryLastUpdatedMs = state.categoryLastUpdatedMs + updatedCategories,
                     sourceStatuses = statuses,
                     isInitialLoading = false,
-                    isRefreshing = false,
                     lastUpdatedMs = fetchedAtMs,
                     successfulSourcesCount = successfulCount,
                     totalActiveSourcesCount = totalActiveCount,
@@ -396,14 +473,11 @@ class WorldWireViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun selectCategory(category: NewsCategory) {
         _uiState.update { state ->
-            // Clear the new-story badge for this tab once the user opens it
-            val clearedBadges = state.newCountByCategory - category
             state.copy(
                 selectedCategory = category,
-                newCountByCategory = clearedBadges
+                newCountByCategory = state.newCountByCategory - category
             )
         }
-        // Trigger an immediate targeted refresh for this segment's feeds
         refreshSegmentInRealTime(category)
     }
 
@@ -492,33 +566,9 @@ class WorldWireViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun filteredArticles(state: WorldWireUiState): List<Article> {
-        val ranked = StoryDeduplicator.rankForCategory(state.articles, state.selectedCategory)
-        val query = state.searchQuery.trim().lowercase()
-        val sourceFilter = state.selectedSourceFilter
-
-        return ranked.filter { article ->
-            val matchesSource = sourceFilter == null ||
-                article.sourceName.equals(sourceFilter, ignoreCase = true) ||
-                article.alsoReportedBy.any { it.sourceName.equals(sourceFilter, ignoreCase = true) }
-
-            val matchesQuery = query.isEmpty() ||
-                article.title.lowercase().contains(query) ||
-                article.excerpt.lowercase().contains(query) ||
-                article.sourceName.lowercase().contains(query) ||
-                article.alsoReportedBy.any { it.sourceName.lowercase().contains(query) }
-
-            matchesSource && matchesQuery
-        }
-    }
-
     override fun onCleared() {
         super.onCleared()
-        newsPollingJob?.cancel()
-        marketPollingJob?.cancel()
-        cryptoStreamJob?.cancel()
-        clockTickJob?.cancel()
-        segmentRefreshJob?.cancel()
+        onAppBackground()
         summaryJob?.cancel()
     }
 }

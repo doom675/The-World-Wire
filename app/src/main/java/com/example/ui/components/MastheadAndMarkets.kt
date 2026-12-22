@@ -38,26 +38,28 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.data.model.MarketQuote
 import com.example.data.model.MarketTickDirection
 import com.example.data.model.NewsCategory
 import com.example.ui.theme.EditorialTheme
 import com.example.util.TimeFormatter
+import kotlinx.coroutines.flow.StateFlow
 
 @Composable
 fun EditorialMasthead(
     lastUpdatedMs: Long,
-    nowMs: Long,
+    liveClockMs: StateFlow<Long>,
     isRefreshing: Boolean,
     isDarkMode: Boolean,
     showFeedActions: Boolean,
@@ -67,87 +69,20 @@ fun EditorialMasthead(
     modifier: Modifier = Modifier
 ) {
     val colors = EditorialTheme.colors
-    val pulseTransition = rememberInfiniteTransition(label = "live_pulse")
-    val pulseAlpha by pulseTransition.animateFloat(
-        initialValue = 1f,
-        targetValue = 0.25f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(900),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "live_pulse_alpha"
-    )
 
     Column(
         modifier = modifier
             .fillMaxWidth()
             .background(MaterialTheme.colorScheme.background)
     ) {
-        // Top utility strip: LIVE + ticking Updated time + Edition date
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(2.dp))
-                        .background(colors.accentRed)
-                        .padding(horizontal = 6.dp, vertical = 2.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(6.dp)
-                                .alpha(pulseAlpha)
-                                .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.onSecondary)
-                        )
-                        Text(
-                            text = stringResource(R.string.live_label),
-                            style = MaterialTheme.typography.labelMedium.copy(
-                                fontSize = 10.sp,
-                                letterSpacing = 1.sp
-                            ),
-                            color = MaterialTheme.colorScheme.onSecondary
-                        )
-                    }
-                }
-                Text(
-                    text = if (isRefreshing) {
-                        stringResource(R.string.updating_label)
-                    } else if (lastUpdatedMs > 0L) {
-                        stringResource(R.string.updated_prefix, TimeFormatter.relativeTime(lastUpdatedMs, nowMs))
-                    } else {
-                        TimeFormatter.dateline(nowMs)
-                    },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = colors.inkMeta,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            Text(
-                text = TimeFormatter.dateline(nowMs),
-                style = MaterialTheme.typography.labelSmall,
-                color = colors.inkMeta,
-                maxLines = 1
-            )
-        }
+        LiveUtilityStrip(
+            lastUpdatedMs = lastUpdatedMs,
+            liveClockMs = liveClockMs,
+            isRefreshing = isRefreshing
+        )
 
         HorizontalDivider(thickness = 0.75.dp, color = colors.divider)
 
-        // Masthead Row
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -223,13 +158,100 @@ fun EditorialMasthead(
 }
 
 @Composable
+private fun LiveUtilityStrip(
+    lastUpdatedMs: Long,
+    liveClockMs: StateFlow<Long>,
+    isRefreshing: Boolean
+) {
+    val colors = EditorialTheme.colors
+    // Isolated 1-second clock read: only this compact row recomposes each second
+    val nowMs by liveClockMs.collectAsStateWithLifecycle()
+
+    val pulseTransition = rememberInfiniteTransition(label = "live_pulse")
+    val pulseAlpha by pulseTransition.animateFloat(
+        initialValue = 1f,
+        targetValue = 0.25f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(900),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "live_pulse_alpha"
+    )
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(colors.accentRed)
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    // GPU-only alpha animation via graphicsLayer
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .graphicsLayer { alpha = pulseAlpha }
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.onSecondary)
+                    )
+                    Text(
+                        text = stringResource(R.string.live_label),
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontSize = 10.sp,
+                            letterSpacing = 1.sp
+                        ),
+                        color = MaterialTheme.colorScheme.onSecondary
+                    )
+                }
+            }
+            Text(
+                text = if (isRefreshing) {
+                    stringResource(R.string.updating_label)
+                } else if (lastUpdatedMs > 0L) {
+                    stringResource(R.string.updated_prefix, TimeFormatter.relativeTime(lastUpdatedMs, nowMs))
+                } else {
+                    TimeFormatter.dateline(nowMs)
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.inkMeta,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        Text(
+            text = TimeFormatter.dateline(nowMs),
+            style = MaterialTheme.typography.labelSmall,
+            color = colors.inkMeta,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
 fun MarketsStrip(
     quotes: List<MarketQuote>,
     isCryptoStreaming: Boolean,
-    nowMs: Long,
+    liveClockMs: StateFlow<Long>,
     modifier: Modifier = Modifier
 ) {
     val colors = EditorialTheme.colors
+    // Isolated clock read scoped strictly to the ticker strip
+    val nowMs by liveClockMs.collectAsStateWithLifecycle()
+
     Column(
         modifier = modifier
             .fillMaxWidth()

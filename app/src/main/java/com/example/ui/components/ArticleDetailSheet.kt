@@ -50,7 +50,14 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.SubcomposeAsyncImage
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
+import coil.compose.AsyncImage
+import coil.request.CachePolicy
+import coil.request.ImageRequest
 import com.example.R
 import com.example.data.model.Article
 import com.example.data.model.SummaryState
@@ -140,13 +147,24 @@ fun ArticleDetailSheet(
                 color = colors.inkMeta
             )
 
-            if (!article.imageUrl.isNullOrBlank()) {
+            val context = LocalContext.current
+            var imageFailed by remember(article.imageUrl) { mutableStateOf(false) }
+            if (!article.imageUrl.isNullOrBlank() && !imageFailed) {
                 Spacer(modifier = Modifier.height(14.dp))
-                SubcomposeAsyncImage(
-                    model = article.imageUrl,
+                val imageRequest = remember(article.imageUrl) {
+                    ImageRequest.Builder(context)
+                        .data(article.imageUrl)
+                        .crossfade(180)
+                        .memoryCachePolicy(CachePolicy.ENABLED)
+                        .diskCachePolicy(CachePolicy.ENABLED)
+                        .size(1200, 675)
+                        .build()
+                }
+                AsyncImage(
+                    model = imageRequest,
                     contentDescription = article.title,
                     contentScale = ContentScale.Crop,
-                    error = {},
+                    onError = { imageFailed = true },
                     modifier = Modifier
                         .fillMaxWidth()
                         .aspectRatio(16f / 9f)
