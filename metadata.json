@@ -1,0 +1,6 @@
+{
+  "name": "The World Wire",
+  "description": "Global and Pakistan news aggregator with Daylight Editorial newspaper styling, live RSS refresh, story deduplication, market strip, and optional AI summaries.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
